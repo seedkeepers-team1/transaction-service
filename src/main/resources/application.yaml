@@ -1,6 +1,7 @@
 server:
   port: 9002
   shutdown: graceful
+
 spring:
   application:
     name: transaction-service
@@ -15,11 +16,21 @@ spring:
     port: 5672
     username: user
     password: password
+  cloud:
+    function:
+      definition: seedPacketsReserved
+    stream:
+      bindings:
+        seedPacketsReserved-in-0:
+          destination: seed-packets-reserved
+          group: transaction-service
+          content-type: application/json
   security:
     oauth2:
       resourceserver:
         jwt:
           issuer-uri: http://keycloak:8080/realms/Seedkeepers
+
 management:
   endpoints:
     web:
