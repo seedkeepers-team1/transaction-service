@@ -16,6 +16,14 @@ spring:
     port: 5672
     username: user
     password: password
+  mvc:
+    problemdetails:
+      enabled: true
+  jackson:
+    deserialization:
+      accept-float-as-int: false
+    mapper:
+      allow-coercion-of-scalars: false
   cloud:
     function:
       definition: seedPacketsReserved
@@ -30,6 +38,9 @@ spring:
       resourceserver:
         jwt:
           issuer-uri: http://keycloak:8080/realms/Seedkeepers
+
+catalog:
+  service-url: ${CATALOG_SERVICE_URL:http://localhost:9001}
 
 management:
   endpoints:
