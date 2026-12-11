@@ -1,58 +1,36 @@
 package com.seedkeepers.transactionservice.order;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
-import com.seedkeepers.transactionservice.catalog.AllocationOutcome;
-import com.seedkeepers.transactionservice.catalog.CatalogClient;
-import com.seedkeepers.transactionservice.catalog.CatalogUnavailableException;
+import com.seedkeepers.transactionservice.event.OrderPlaced;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class OrderService {
 
     private final PurchaseOrderRepository orders;
-    private final CatalogClient catalog;
+    private final ApplicationEventPublisher events;
 
-    public OrderService(PurchaseOrderRepository orders, CatalogClient catalog) {
+    public OrderService(PurchaseOrderRepository orders, ApplicationEventPublisher events) {
         this.orders = orders;
-        this.catalog = catalog;
+        this.events = events;
     }
 
+    @Transactional
     public PlacedOrder place(String memberId, OrderRequest request) {
-        UUID orderId = request.orderId();
-
         boolean isNew = orders.insertPending(memberId, request);
-        PurchaseOrder order = orders.findById(orderId).orElseThrow();
+        PurchaseOrder order = orders.findById(request.orderId()).orElseThrow();
         if (!isNew && !order.matches(memberId, request)) {
             throw new OrderConflictException("This order id was already used for a different order");
         }
-        if (order.status() == OrderStatus.CONFIRMED) {
-            return new PlacedOrder(order, false);
+        if (order.status() == OrderStatus.PENDING) {
+            events.publishEvent(new OrderPlaced(UUID.randomUUID(), order.orderId(), order.memberId(),
+                    order.lotId(), order.packets(), Instant.now()));
         }
-        if (order.status() == OrderStatus.REJECTED) {
-            throw new OrderRejectedException(order.failureCode());
-        }
-
-        AllocationOutcome outcome;
-        try {
-            outcome = catalog.allocate(order.lotId(), orderId, order.packets());
-        } catch (CatalogUnavailableException e) {
-            throw new OrderPendingException(orderId, e);
-        }
-
-        if (outcome == AllocationOutcome.ALLOCATED) {
-            boolean confirmedNow = orders.markConfirmed(orderId);
-            return new PlacedOrder(orders.findById(orderId).orElseThrow(), confirmedNow);
-        }
-        if (outcome == AllocationOutcome.CONFLICT) {
-            throw new OrderConflictException("Catalog holds a different allocation for this order id; the order stays PENDING");
-        }
-        orders.markRejected(orderId, outcome.name());
-        PurchaseOrder after = orders.findById(orderId).orElseThrow();
-        if (after.status() == OrderStatus.CONFIRMED) {
-            return new PlacedOrder(after, false);
-        }
-        throw new OrderRejectedException(after.failureCode());
+        return new PlacedOrder(order, isNew);
     }
 
     public List<PurchaseOrder> myOrders(String memberId) {

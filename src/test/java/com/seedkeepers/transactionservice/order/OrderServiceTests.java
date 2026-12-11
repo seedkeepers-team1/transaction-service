@@ -1,18 +1,20 @@
 package com.seedkeepers.transactionservice.order;
 
+import java.time.Instant;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
-import com.seedkeepers.transactionservice.catalog.AllocationOutcome;
-import com.seedkeepers.transactionservice.catalog.CatalogClient;
-import com.seedkeepers.transactionservice.catalog.CatalogUnavailableException;
+import com.seedkeepers.transactionservice.event.OrderPlaced;
+import com.seedkeepers.transactionservice.event.StockAllocated;
+import com.seedkeepers.transactionservice.event.StockRejected;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.cloud.stream.function.StreamBridge;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.RabbitMQContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -21,8 +23,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -40,16 +44,19 @@ class OrderServiceTests {
     static RabbitMQContainer rabbitmq = new RabbitMQContainer("rabbitmq:4-management");
 
     @Autowired OrderService service;
+    @Autowired OrderOutcomes outcomes;
     @Autowired PurchaseOrderRepository orders;
     @Autowired JdbcTemplate jdbc;
+    @Autowired TransactionTemplate transactions;
 
-    @MockitoBean CatalogClient catalog;
+    @MockitoBean StreamBridge streamBridge;
     @MockitoBean JwtDecoder decoder;
 
     @BeforeEach
     void reset() {
         jdbc.update("DELETE FROM purchase_order");
-        when(catalog.allocate(anyLong(), any(UUID.class), anyInt())).thenReturn(AllocationOutcome.ALLOCATED);
+        jdbc.update("DELETE FROM processed_event");
+        when(streamBridge.send(anyString(), any())).thenReturn(true);
     }
 
     private static OrderRequest order(UUID id, int packets) {
@@ -60,81 +67,41 @@ class OrderServiceTests {
         return orders.findById(id).orElseThrow().status();
     }
 
-    @Test
-    void catalogSaysYesSoTheOrderIsConfirmed() {
-        UUID id = UUID.randomUUID();
-        PlacedOrder placed = service.place("maya-sub", order(id, 2));
-        assertThat(placed.created()).isTrue();
-        assertThat(placed.order().status()).isEqualTo(OrderStatus.CONFIRMED);
-        assertThat(placed.order().memberId()).isEqualTo("maya-sub");
-        verify(catalog).allocate(1L, id, 2);
+    private static StockAllocated allocated(UUID id) {
+        return new StockAllocated(UUID.randomUUID(), id, 1L, 2, Instant.now());
     }
 
     @Test
-    void pendingIsSavedBeforeCatalogIsCalled() {
+    void newOrderIsSavedPendingAndPublishedAfterCommit() {
         UUID id = UUID.randomUUID();
-        AtomicReference<OrderStatus> duringCall = new AtomicReference<>();
-        when(catalog.allocate(1L, id, 2)).thenAnswer(call -> {
-            duringCall.set(statusOf(id));
-            return AllocationOutcome.ALLOCATED;
+        PlacedOrder placed = transactions.execute(status -> {
+            PlacedOrder inside = service.place("maya-sub", order(id, 2));
+            verify(streamBridge, never()).send(anyString(), any());
+            return inside;
         });
-        service.place("maya-sub", order(id, 2));
-        assertThat(duringCall.get()).isEqualTo(OrderStatus.PENDING);
+        assertThat(placed.created()).isTrue();
+        assertThat(placed.order().status()).isEqualTo(OrderStatus.PENDING);
+        verify(streamBridge).send(eq("orderPlaced-out-0"),
+                argThat((OrderPlaced e) -> e.orderId().equals(id) && e.memberId().equals("maya-sub") && e.packets() == 2));
     }
 
     @Test
-    void notEnoughStockRejectsAndRemembersWhy() {
-        UUID id = UUID.randomUUID();
-        when(catalog.allocate(1L, id, 9)).thenReturn(AllocationOutcome.INSUFFICIENT_STOCK);
-        assertThatThrownBy(() -> service.place("maya-sub", order(id, 9)))
-                .isInstanceOf(OrderRejectedException.class);
-        PurchaseOrder saved = orders.findById(id).orElseThrow();
-        assertThat(saved.status()).isEqualTo(OrderStatus.REJECTED);
-        assertThat(saved.failureCode()).isEqualTo("INSUFFICIENT_STOCK");
-        assertThatThrownBy(() -> service.place("maya-sub", order(id, 9)))
-                .isInstanceOf(OrderRejectedException.class);
-        verify(catalog, times(1)).allocate(1L, id, 9);
-    }
-
-    @Test
-    void unknownLotRejects() {
-        UUID id = UUID.randomUUID();
-        when(catalog.allocate(1L, id, 1)).thenReturn(AllocationOutcome.LOT_NOT_FOUND);
-        assertThatThrownBy(() -> service.place("maya-sub", order(id, 1)))
-                .isInstanceOf(OrderRejectedException.class);
-        assertThat(orders.findById(id).orElseThrow().failureCode()).isEqualTo("LOT_NOT_FOUND");
-    }
-
-    @Test
-    void catalogDownLeavesTheOrderPending() {
-        UUID id = UUID.randomUUID();
-        when(catalog.allocate(1L, id, 2)).thenThrow(new CatalogUnavailableException("Catalog did not answer", null));
-        assertThatThrownBy(() -> service.place("maya-sub", order(id, 2)))
-                .isInstanceOf(OrderPendingException.class);
-        assertThat(statusOf(id)).isEqualTo(OrderStatus.PENDING);
-    }
-
-    @Test
-    void sendingTheSameOrderAgainFinishesAPendingOrder() {
-        UUID id = UUID.randomUUID();
-        when(catalog.allocate(1L, id, 2))
-                .thenThrow(new CatalogUnavailableException("Catalog did not answer", null))
-                .thenReturn(AllocationOutcome.ALLOCATED);
-        assertThatThrownBy(() -> service.place("maya-sub", order(id, 2)))
-                .isInstanceOf(OrderPendingException.class);
-        PlacedOrder retried = service.place("maya-sub", order(id, 2));
-        assertThat(retried.created()).isTrue();
-        assertThat(retried.order().status()).isEqualTo(OrderStatus.CONFIRMED);
-        verify(catalog, times(2)).allocate(1L, id, 2);
-    }
-
-    @Test
-    void repeatingAConfirmedOrderDoesNotCallCatalogAgain() {
+    void aPendingOrderSentAgainIsPublishedAgain() {
         UUID id = UUID.randomUUID();
         service.place("maya-sub", order(id, 2));
         PlacedOrder again = service.place("maya-sub", order(id, 2));
         assertThat(again.created()).isFalse();
-        verify(catalog, times(1)).allocate(1L, id, 2);
+        verify(streamBridge, times(2)).send(eq("orderPlaced-out-0"), any());
+    }
+
+    @Test
+    void aConfirmedOrderSentAgainIsNotPublishedAgain() {
+        UUID id = UUID.randomUUID();
+        service.place("maya-sub", order(id, 2));
+        outcomes.allocated(allocated(id));
+        PlacedOrder again = service.place("maya-sub", order(id, 2));
+        assertThat(again.order().status()).isEqualTo(OrderStatus.CONFIRMED);
+        verify(streamBridge, times(1)).send(eq("orderPlaced-out-0"), any());
     }
 
     @Test
@@ -148,21 +115,40 @@ class OrderServiceTests {
     }
 
     @Test
-    void aCatalogConflictLeavesTheOrderPending() {
+    void stockAllocatedConfirmsTheOrder() {
         UUID id = UUID.randomUUID();
-        when(catalog.allocate(1L, id, 2)).thenReturn(AllocationOutcome.CONFLICT);
-        assertThatThrownBy(() -> service.place("maya-sub", order(id, 2)))
-                .isInstanceOf(OrderConflictException.class);
-        assertThat(statusOf(id)).isEqualTo(OrderStatus.PENDING);
+        service.place("maya-sub", order(id, 2));
+        outcomes.allocated(allocated(id));
+        assertThat(statusOf(id)).isEqualTo(OrderStatus.CONFIRMED);
     }
 
     @Test
-    void aConfirmedOrderCannotBeRejectedLater() {
+    void stockRejectedRejectsTheOrderWithItsReason() {
         UUID id = UUID.randomUUID();
-        assertThat(orders.insertPending("maya-sub", order(id, 2))).isTrue();
-        assertThat(orders.insertPending("maya-sub", order(id, 2))).isFalse();
-        assertThat(orders.markConfirmed(id)).isTrue();
-        assertThat(orders.markRejected(id, "INSUFFICIENT_STOCK")).isFalse();
+        service.place("maya-sub", order(id, 9));
+        outcomes.rejected(new StockRejected(UUID.randomUUID(), id, 1L, "INSUFFICIENT_STOCK", Instant.now()));
+        PurchaseOrder saved = orders.findById(id).orElseThrow();
+        assertThat(saved.status()).isEqualTo(OrderStatus.REJECTED);
+        assertThat(saved.failureCode()).isEqualTo("INSUFFICIENT_STOCK");
+    }
+
+    @Test
+    void theSameEventDeliveredTwiceIsIgnored() {
+        UUID id = UUID.randomUUID();
+        service.place("maya-sub", order(id, 2));
+        StockAllocated event = allocated(id);
+        outcomes.allocated(event);
+        outcomes.allocated(event);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM processed_event", Integer.class)).isEqualTo(1);
+        assertThat(statusOf(id)).isEqualTo(OrderStatus.CONFIRMED);
+    }
+
+    @Test
+    void aLateRejectionCannotUndoAConfirmation() {
+        UUID id = UUID.randomUUID();
+        service.place("maya-sub", order(id, 2));
+        outcomes.allocated(allocated(id));
+        outcomes.rejected(new StockRejected(UUID.randomUUID(), id, 1L, "INSUFFICIENT_STOCK", Instant.now()));
         assertThat(statusOf(id)).isEqualTo(OrderStatus.CONFIRMED);
     }
 
