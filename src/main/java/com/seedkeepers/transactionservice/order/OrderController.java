@@ -28,7 +28,7 @@ public class OrderController {
     public ResponseEntity<PurchaseOrder> place(@Valid @RequestBody OrderRequest request,
                                                @AuthenticationPrincipal Jwt jwt) {
         PlacedOrder placed = service.place(jwt.getSubject(), request);
-        HttpStatus status = placed.created() ? HttpStatus.CREATED : HttpStatus.OK;
+        HttpStatus status = placed.created() ? HttpStatus.ACCEPTED : HttpStatus.OK;
         return ResponseEntity.status(status).body(placed.order());
     }
 

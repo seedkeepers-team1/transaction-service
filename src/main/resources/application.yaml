@@ -26,11 +26,23 @@ spring:
       allow-coercion-of-scalars: false
   cloud:
     function:
-      definition: seedPacketsReserved
+      definition: seedPacketsReserved;stockAllocated;stockRejected
     stream:
+      output-bindings: orderPlaced-out-0
       bindings:
         seedPacketsReserved-in-0:
           destination: seed-packets-reserved
+          group: transaction-service
+          content-type: application/json
+        orderPlaced-out-0:
+          destination: order-placed
+          content-type: application/json
+        stockAllocated-in-0:
+          destination: stock-allocated
+          group: transaction-service
+          content-type: application/json
+        stockRejected-in-0:
+          destination: stock-rejected
           group: transaction-service
           content-type: application/json
   security:
@@ -38,9 +50,6 @@ spring:
       resourceserver:
         jwt:
           issuer-uri: http://keycloak:8080/realms/Seedkeepers
-
-catalog:
-  service-url: ${CATALOG_SERVICE_URL:http://localhost:9001}
 
 management:
   endpoints:

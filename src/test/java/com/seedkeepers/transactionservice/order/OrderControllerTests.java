@@ -35,9 +35,9 @@ class OrderControllerTests {
     private static final String BODY = """
             {"orderId":"9a7b3c1d-2e4f-4a6b-8c0d-1e2f3a4b5c6d","lotId":1,"packets":2,"growingPlan":"Home garden"}
             """;
-    private static final PurchaseOrder CONFIRMED = new PurchaseOrder(ORDER, "maya-sub", 1L, 2, "Home garden",
-            OrderStatus.CONFIRMED, null,
-            OffsetDateTime.parse("2026-12-09T12:00:00Z"), OffsetDateTime.parse("2026-12-09T12:00:01Z"));
+    private static final PurchaseOrder PENDING = new PurchaseOrder(ORDER, "maya-sub", 1L, 2, "Home garden",
+            OrderStatus.PENDING, null,
+            OffsetDateTime.parse("2026-12-11T12:00:00Z"), OffsetDateTime.parse("2026-12-11T12:00:00Z"));
 
     @Autowired
     MockMvc mvc;
@@ -64,23 +64,23 @@ class OrderControllerTests {
     }
 
     @Test
-    void memberPlacesOrderWithTokenIdentity() throws Exception {
-        when(service.place(eq("maya-sub"), any())).thenReturn(new PlacedOrder(CONFIRMED, true));
+    void newOrderIsAcceptedWithTokenIdentity() throws Exception {
+        when(service.place(eq("maya-sub"), any())).thenReturn(new PlacedOrder(PENDING, true));
         mvc.perform(post("/orders").with(maya())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"orderId":"9a7b3c1d-2e4f-4a6b-8c0d-1e2f3a4b5c6d","lotId":1,"packets":2,
                                  "growingPlan":"Home garden","memberId":"milo"}
                                 """))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.status").value("CONFIRMED"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.status").value("PENDING"))
                 .andExpect(jsonPath("$.memberId").value("maya-sub"));
         verify(service).place("maya-sub", new OrderRequest(ORDER, 1L, 2, "Home garden"));
     }
 
     @Test
     void sameOrderAgainReturns200() throws Exception {
-        when(service.place(eq("maya-sub"), any())).thenReturn(new PlacedOrder(CONFIRMED, false));
+        when(service.place(eq("maya-sub"), any())).thenReturn(new PlacedOrder(PENDING, false));
         mvc.perform(post("/orders").with(maya()).contentType(MediaType.APPLICATION_JSON).content(BODY))
                 .andExpect(status().isOk());
     }
@@ -125,29 +125,6 @@ class OrderControllerTests {
     }
 
     @Test
-    void catalogDownReturns503WithOrderId() throws Exception {
-        when(service.place(eq("maya-sub"), any())).thenThrow(new OrderPendingException(ORDER, null));
-        mvc.perform(post("/orders").with(maya()).contentType(MediaType.APPLICATION_JSON).content(BODY))
-                .andExpect(status().isServiceUnavailable())
-                .andExpect(jsonPath("$.orderId").value(ORDER.toString()));
-    }
-
-    @Test
-    void notEnoughStockReturns409() throws Exception {
-        when(service.place(eq("maya-sub"), any())).thenThrow(new OrderRejectedException("INSUFFICIENT_STOCK"));
-        mvc.perform(post("/orders").with(maya()).contentType(MediaType.APPLICATION_JSON).content(BODY))
-                .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.code").value("INSUFFICIENT_STOCK"));
-    }
-
-    @Test
-    void unknownLotReturns404() throws Exception {
-        when(service.place(eq("maya-sub"), any())).thenThrow(new OrderRejectedException("LOT_NOT_FOUND"));
-        mvc.perform(post("/orders").with(maya()).contentType(MediaType.APPLICATION_JSON).content(BODY))
-                .andExpect(status().isNotFound());
-    }
-
-    @Test
     void reusedOrderIdReturns409() throws Exception {
         when(service.place(eq("maya-sub"), any())).thenThrow(new OrderConflictException("used"));
         mvc.perform(post("/orders").with(maya()).contentType(MediaType.APPLICATION_JSON).content(BODY))
@@ -156,7 +133,7 @@ class OrderControllerTests {
 
     @Test
     void memberListsOwnOrders() throws Exception {
-        when(service.myOrders("maya-sub")).thenReturn(List.of(CONFIRMED));
+        when(service.myOrders("maya-sub")).thenReturn(List.of(PENDING));
         mvc.perform(get("/orders").with(maya()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].orderId").value(ORDER.toString()));
